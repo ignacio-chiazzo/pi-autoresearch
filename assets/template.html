@@ -152,6 +152,49 @@
       border-bottom: 1px solid var(--line);
       white-space: nowrap;
     }
+    thead th.sortable {
+      cursor: pointer;
+      user-select: none;
+    }
+    thead th.sortable:hover {
+      color: var(--text);
+      background: #171e26;
+    }
+    thead th.sorted {
+      color: #fff;
+    }
+    .sort-btn {
+      appearance: none;
+      background: none;
+      border: 0;
+      padding: 0;
+      margin: 0;
+      color: inherit;
+      font: inherit;
+      text-transform: inherit;
+      letter-spacing: inherit;
+      cursor: pointer;
+      display: inline-flex;
+      align-items: center;
+      gap: 5px;
+    }
+    .sort-btn:focus-visible {
+      outline: 2px solid var(--accent);
+      outline-offset: 3px;
+      border-radius: 3px;
+    }
+    .sort-indicator {
+      font-size: 9px;
+      line-height: 1;
+      opacity: 0.45;
+    }
+    thead th.sortable:hover .sort-indicator {
+      opacity: 0.85;
+    }
+    thead th.sorted .sort-indicator {
+      color: var(--accent);
+      opacity: 1;
+    }
     tbody td {
       border-bottom: 1px solid #222a33;
       padding: 10px;
@@ -364,6 +407,13 @@
 
     const OBJECTIVE_COLORS = ['#58a6ff', '#d2a8ff', '#ffa657', '#56d4dd', '#ff7b72', '#e3b341'];
     const ALL_OBJECTIVES_TAB = 'all';
+    const OBJECTIVE_SORT_PREFIX = 'objective:';
+    const STATUS_SORT_ORDER = {
+      keep: 0,
+      discard: 1,
+      checks_failed: 2,
+      crash: 3,
+    };
 
     const session = {
       config: null,
@@ -383,7 +433,11 @@
       tab: ALL_OBJECTIVES_TAB,
     };
 
-    const SINGLE_TABLE_HEAD = document.getElementById('table-head').innerHTML;
+    const tableSort = {
+      key: 'run',
+      direction: 'asc',
+    };
+
     let lastDataText = '';
     let lastViewText = '';
     let liveEventSource = null;
@@ -392,6 +446,7 @@
 
     function initializePage() {
       wireChartHover();
+      wireTableSort();
       if (isServedOverHttp()) {
         refreshFromServer();
         startLiveUpdates();
@@ -781,23 +836,164 @@
       return session.runs.filter(run => run.status === 'keep').length;
     }
 
-    function renderTable() {
-      renderTableHead();
-      const body = document.getElementById('table-body');
-      body.innerHTML = '';
-      session.runs.forEach((run, index) => body.appendChild(buildRow(run, index)));
+    function tableColumns() {
+      const metricColumns = isMultiObjective()
+        ? session.objectives.objectives.map(def => ({
+            label: def.name,
+            sortKey: OBJECTIVE_SORT_PREFIX + def.name,
+            defaultDirection: def.direction === 'higher' ? 'desc' : 'asc',
+          }))
+        : [
+            {
+              label: session.config?.metricName || 'Metric',
+              id: 'metric-header',
+              sortKey: 'metric',
+              defaultDirection: session.direction === 'higher' ? 'desc' : 'asc',
+            },
+            { label: 'Δ baseline' },
+          ];
+
+      return [
+        { label: 'Run', sortKey: 'run', defaultDirection: 'asc' },
+        { label: 'Status', sortKey: 'status', defaultDirection: 'asc' },
+        ...metricColumns,
+        { label: 'Confidence', sortKey: 'confidence', defaultDirection: 'desc' },
+        { label: 'Commit' },
+        { label: 'Description' },
+        { label: 'Hypothesis' },
+        { label: 'Reason' },
+        { label: 'Next' },
+      ];
     }
 
-    function renderTableHead() {
-      const head = document.getElementById('table-head');
-      if (!isMultiObjective()) {
-        head.innerHTML = SINGLE_TABLE_HEAD;
-        setText('metric-header', session.config.metricName);
-        return;
+    function ensureValidTableSort(columns) {
+      if (!columns.some(col => col.sortKey === tableSort.key)) {
+        tableSort.key = 'run';
+        tableSort.direction = 'asc';
       }
-      const objectiveHeads = session.objectives.objectives.map(def => '<th>' + escapeHtml(def.name) + '</th>');
-      head.innerHTML = ['<th>Run</th>', '<th>Status</th>', ...objectiveHeads,
-        '<th>Confidence</th>', '<th>Commit</th>', '<th>Description</th>', '<th>Hypothesis</th>', '<th>Reason</th>', '<th>Next</th>'].join('');
+    }
+
+    function wireTableSort() {
+      const head = document.getElementById('table-head');
+      head.addEventListener('click', (event) => {
+        const th = event.target?.closest?.('th[data-sort-key]');
+        if (!th) return;
+        const sortKey = th.dataset.sortKey;
+        const preserveFocus = document.activeElement?.closest?.('th[data-sort-key]') === th;
+        toggleTableSort(sortKey);
+        if (preserveFocus) {
+          const nextTh = Array.from(head.querySelectorAll('th[data-sort-key]'))
+            .find(cell => cell.dataset.sortKey === sortKey);
+          nextTh?.querySelector('button')?.focus();
+        }
+      });
+    }
+
+    function toggleTableSort(sortKey) {
+      const column = tableColumns().find(col => col.sortKey === sortKey);
+      if (!column) return;
+
+      if (tableSort.key === sortKey) {
+        tableSort.direction = tableSort.direction === 'asc' ? 'desc' : 'asc';
+      } else {
+        tableSort.key = sortKey;
+        tableSort.direction = column.defaultDirection || 'asc';
+      }
+      renderTable();
+    }
+
+    function statusSortRank(status) {
+      return Object.prototype.hasOwnProperty.call(STATUS_SORT_ORDER, status) ? STATUS_SORT_ORDER[status] : 99;
+    }
+
+    function primaryMetricSortValue(run) {
+      if (isCrashRun(run)) return null;
+      return Number.isFinite(run.metric) ? run.metric : null;
+    }
+
+    function objectiveSortValue(run, name) {
+      const value = metricValue(run, name);
+      return Number.isFinite(value) ? value : null;
+    }
+
+    function confidenceSortValue(run) {
+      if (run.confidence == null || run.confidence === false) return null;
+      const num = Number(run.confidence);
+      return Number.isFinite(num) ? num : null;
+    }
+
+    function compareNullableNumbers(aVal, bVal, direction) {
+      const aMissing = aVal == null;
+      const bMissing = bVal == null;
+      if (aMissing && bMissing) return 0;
+      if (aMissing) return 1;
+      if (bMissing) return -1;
+      return direction === 'asc' ? aVal - bVal : bVal - aVal;
+    }
+
+    function compareRunEntries(a, b) {
+      const dir = tableSort.direction;
+      let cmp = 0;
+
+      if (tableSort.key === 'run') {
+        const aRun = a.run.run || (a.index + 1);
+        const bRun = b.run.run || (b.index + 1);
+        cmp = dir === 'asc' ? aRun - bRun : bRun - aRun;
+      } else if (tableSort.key === 'status') {
+        const aRank = statusSortRank(a.run.status);
+        const bRank = statusSortRank(b.run.status);
+        cmp = dir === 'asc' ? aRank - bRank : bRank - aRank;
+      } else if (tableSort.key === 'metric') {
+        cmp = compareNullableNumbers(primaryMetricSortValue(a.run), primaryMetricSortValue(b.run), dir);
+      } else if (tableSort.key === 'confidence') {
+        cmp = compareNullableNumbers(confidenceSortValue(a.run), confidenceSortValue(b.run), dir);
+      } else if (tableSort.key.startsWith(OBJECTIVE_SORT_PREFIX)) {
+        const name = tableSort.key.slice(OBJECTIVE_SORT_PREFIX.length);
+        cmp = compareNullableNumbers(objectiveSortValue(a.run, name), objectiveSortValue(b.run, name), dir);
+      }
+
+      return cmp !== 0 ? cmp : a.index - b.index;
+    }
+
+    function sortedRunEntries() {
+      return session.runs
+        .map((run, index) => ({ run, index }))
+        .sort(compareRunEntries);
+    }
+
+    function renderTable() {
+      const columns = tableColumns();
+      ensureValidTableSort(columns);
+      renderTableHead(columns);
+      const body = document.getElementById('table-body');
+      body.innerHTML = '';
+      sortedRunEntries().forEach(({ run, index }) => body.appendChild(buildRow(run, index)));
+    }
+
+    function renderTableHead(columns) {
+      const head = document.getElementById('table-head');
+      head.innerHTML = columns.map(headerCellHtml).join('');
+    }
+
+    function headerCellHtml(column) {
+      const idAttr = column.id ? ' id="' + escapeHtml(column.id) + '"' : '';
+      if (!column.sortKey) {
+        return '<th' + idAttr + '>' + escapeHtml(column.label) + '</th>';
+      }
+
+      const isActive = tableSort.key === column.sortKey;
+      const ariaSort = isActive ? (tableSort.direction === 'asc' ? 'ascending' : 'descending') : 'none';
+      const indicator = isActive ? (tableSort.direction === 'asc' ? '▲' : '▼') : '⇅';
+      const classes = isActive ? 'sortable sorted' : 'sortable';
+
+      return '<th' + idAttr
+        + ' class="' + classes + '"'
+        + ' data-sort-key="' + escapeHtml(column.sortKey) + '"'
+        + ' aria-sort="' + ariaSort + '">'
+        + '<button type="button" class="sort-btn">'
+        + '<span>' + escapeHtml(column.label) + '</span>'
+        + '<span class="sort-indicator" aria-hidden="true">' + indicator + '</span>'
+        + '</button></th>';
     }
 
     function metricCells(run) {
